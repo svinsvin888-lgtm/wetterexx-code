@@ -3,14 +3,14 @@ FROM roundcube/roundcubemail:latest-apache
 USER root
 ENV ROUNDCUBEMAIL_DEFAULT_HOST=ssl://imap.foundermail.mx ROUNDCUBEMAIL_DEFAULT_PORT=993 ROUNDCUBEMAIL_DB_TYPE=sqlite ROUNDCUBEMAIL_SKIN=elastic
 RUN apt-get update && apt-get install -y --no-install-recommends python3-venv ca-certificates && rm -rf /var/lib/apt/lists/* \
-    && python3 -m venv /opt/wm && /opt/wm/bin/pip install --no-cache-dir 'Flask>=3.1,<4' 'PyJWT[crypto]>=2.12,<3' 'requests>=2.32.5,<3' 'gunicorn>=23,<27' 'beautifulsoup4>=4.13,<5' \
+    && python3 -m venv /opt/wm && /opt/wm/bin/pip install --no-cache-dir 'Flask>=3.1,<4' 'cryptography>=44' 'requests>=2.32.5,<3' 'gunicorn>=23,<27' 'beautifulsoup4>=4.13,<5' \
     && test -x /usr/local/bin/apache2-foreground && mv /usr/local/bin/apache2-foreground /usr/local/bin/apache-local \
     && mkdir -p /opt/gate /var/roundcube/config
 COPY <<'PYTHON' /opt/gate/gate.py
 import os, re, secrets, time, base64, hashlib, threading
 from urllib.parse import urlencode, urlsplit
 from datetime import timedelta
-import jwt, requests
+import requests
 from flask import Flask, request, session, redirect, Response, render_template_string
 
 app=Flask(__name__)
@@ -18,41 +18,12 @@ URL=(os.getenv('PUBLIC_URL') or os.getenv('RENDER_EXTERNAL_URL') or '').rstrip('
 if not re.fullmatch(r'https://[a-zA-Z0-9.-]+',URL):
     raise RuntimeError('Set PUBLIC_URL to the https origin')
 HOST=urlsplit(URL).netloc
-BOT=os.getenv('BOT_TOKEN','').strip()
-CLIENT=os.getenv('TG_CLIENT_ID','').strip() or BOT.partition(':')[0]
-SECRET=os.getenv('TG_CLIENT_SECRET','').strip()
-CHANNEL='@wetterexx'
-ISSUER='https://oauth.telegram.org'
-CALLBACK=URL+'/auth/callback'
-KEYS=jwt.PyJWKClient(ISSUER+'/.well-known/jwks.json',timeout=6)
 SESSION_SECONDS=30*24*60*60
 app.config.update(SECRET_KEY=secrets.token_bytes(32),SESSION_COOKIE_NAME='__Host-wetterexx',
     SESSION_COOKIE_SECURE=True,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax',
     SESSION_REFRESH_EACH_REQUEST=False,PERMANENT_SESSION_LIFETIME=timedelta(seconds=SESSION_SECONDS),
     MAX_CONTENT_LENGTH=64*1024*1024)
 # One threaded worker. Restart invalidates browser sessions.
-guard=threading.Lock()
-checks={}
-def member(uid):
-    now=time.monotonic()
-    with guard:
-        old=checks.get(uid)
-        if old and old>now:return True
-    try:
-        r=requests.post('https://api.telegram.org/bot'+BOT+'/getChatMember',
-             json={'chat_id':CHANNEL,'user_id':uid},timeout=6,allow_redirects=False)
-        data=r.json()
-        if r.status_code!=200 or data.get('ok')!=True:return None
-        m=data['result']
-        if m['user']['id']!=uid:return None
-        ok=m['status'] in ('member','administrator','creator') or (m['status']=='restricted' and m.get('is_member') is True)
-        if ok:
-            with guard:
-                if len(checks)>4096:checks.clear()
-                checks[uid]=now+15
-        return ok
-    except Exception:return None
-
 @app.after_request
 def protect(r):
     r.headers['Cache-Control']='no-store, private'
@@ -81,50 +52,6 @@ def enforce():
     if request.host.lower()!=HOST.lower():return 'Invalid host',400
     if request.method not in ('GET','HEAD') and request.headers.get('Origin')!=URL:
         return 'Invalid origin',403
-    if not BOT or not SECRET or not CLIENT.isdigit():return landing('setup',503)
-
-@app.get('/auth/start')
-def start():
-    state=secrets.token_urlsafe(32)
-    verifier=secrets.token_urlsafe(48)
-    revoke()
-    session.clear()
-    session['flow']=[state,verifier,time.time()]
-    query=urlencode(dict(client_id=CLIENT,redirect_uri=CALLBACK,response_type='code',
-       scope='openid profile',state=state,code_challenge_method='S256',
-       code_challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')))
-    return clear_mail(redirect(ISSUER+'/auth?'+query,303))
-
-def exchange(code,verifier):
-    resp=requests.post(ISSUER+'/token',auth=(CLIENT,SECRET),timeout=10,allow_redirects=False,
-        data=dict(grant_type='authorization_code',code=code,redirect_uri=CALLBACK,
-                  client_id=CLIENT,code_verifier=verifier))
-    if resp.status_code!=200:raise ValueError()
-    token=resp.json()['id_token']
-    key=KEYS.get_signing_key_from_jwt(token)
-    claims=jwt.decode(token,key.key,algorithms=['RS256'],audience=CLIENT,issuer=ISSUER,
-                options={'require':['exp','iat','sub','id','aud','iss']})
-    uid=int(claims['id'])
-    if uid<=0:raise ValueError()
-    return uid
-
-@app.get('/auth/callback')
-def callback():
-    flow=session.pop('flow',None)
-    state=request.args.get('state','')
-    code=request.args.get('code','')
-    if not flow or not state.isascii() or not secrets.compare_digest(flow[0],state) or time.time()-flow[2]>600 or not code:
-        return landing('failed',400)
-    try: uid=exchange(code,flow[1])
-    except Exception:return landing('failed',401)
-    revoke()
-    session.clear()
-    session.permanent=True
-    session['uid']=uid
-    session['sid']=secrets.token_urlsafe(32)
-    session['until']=time.time()+SESSION_SECONDS
-    return clear_mail(redirect('/',303))
-
 @app.post('/auth/exit')
 def leave():
     revoke()
@@ -132,22 +59,24 @@ def leave():
     return clear_mail(redirect('/',303))
 
 @app.get('/auth/account')
-def account():return landing('account' if session.get('uid') else 'login')
+def account():return redirect('/',303)
 
 @app.route('/',defaults={'path':''},methods=['GET','POST'])
 @app.route('/<path:path>',methods=['GET','POST'])
 def mail(path):
-    uid=session.get('uid')
-    if not uid or session.get('until',0)<=time.time():return landing()
-    ok=member(uid)
-    if ok is None:return landing('offline',503)
-    if not ok:return landing('subscribe',403)
+    if request.path.startswith('/auth/'):return redirect('/',303)
     if path=='' and request.method=='GET' and not request.args.get('_task'):
+        if not session.get('sid') or session.get('until',0)<=time.time():
+            revoke()
+            session.clear()
+            session.permanent=True
+            session['sid']=secrets.token_urlsafe(32)
+            session['until']=time.time()+SESSION_SECONDS
         return screen('mail')
     return forward()
 
 def forward():
-    # Fixed private upstream, never follow redirects, never relay the Telegram cookie.
+    # Fixed private upstream, never follow redirects, never relay the session cookie.
     raw=request.environ.get('RAW_URI') or request.full_path
     if not raw.startswith('/') or raw.startswith('//') or '\\' in raw:return 'Invalid path',400
     headers={k:v for k,v in request.headers if k.lower() in (
@@ -286,8 +215,8 @@ def fetch(c,uid,full=False):
 
 @app.post('/api')
 def api():
-    user=session.get('uid')
-    if not user or not session.get('sid') or session.get('until',0)<=time.time():
+    user=session.get('sid')
+    if not user or session.get('until',0)<=time.time():
         return jsonify(gate=True),401
     if (request.content_length or 0)>16384:return err("Запрос слишком большой.",413)
     data=request.get_json(silent=True)
@@ -300,10 +229,6 @@ def api():
         with lock:boxes.pop(ticket,None)
         return jsonify(ok=True)
     if not allowed(("check",user),80,60):return err("Подожди минуту.",429)
-    status=member(user)
-    if status is not True:
-        if status is False:revoke()
-        return jsonify(gate=True),403 if status is False else 503
     if action=="restore":
         with lock:
             rows=[[v["address"],k] for k,v in boxes.items() if v["keep"]]
@@ -512,6 +437,10 @@ summary{cursor:pointer}details p{line-height:1.6}
 .exitForm{padding:0;margin:0}
 a:focus-visible,button:focus-visible,summary:focus-visible{outline:2px solid #599dde;outline-offset:3px}
 @media(min-width:700px){main{max-width:610px}#view:has(.welcome),#view:has(#addr){max-width:420px;margin:auto}}
+.channel{display:flex;align-items:center;margin:10px 0 18px;background:var(--panel);border:1px solid var(--rule);border-radius:15px;padding:2px 3px 2px 14px;gap:6px}
+.channel a{flex:1;padding:10px 0;color:var(--ink);font-size:15px;font-weight:600;text-decoration:none}
+.channel span{display:block;color:var(--dim);font-size:12px;font-weight:400;margin-top:3px}
+.channel button{color:var(--dim);font-size:23px;width:44px;height:44px}
 </style></head>
 <body>
 <main><header><div id="scene"><div id="snow" aria-hidden="true"></div>
@@ -646,7 +575,7 @@ function account(){
 function login(){
  show('login',`<form><h1>Вход в почту</h1><label for="addr">Адрес почты</label><input id="addr" placeholder="name@flafy.aclclouds.online" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" required><label for="pw">Пароль</label><div class="secret"><input id="pw" autocomplete="current-password" type="password" placeholder="Введите пароль" required><button type="button" aria-label="Показать пароль">${icon('eye')}</button></div><label class="check"><input id="keep" type="checkbox">Запомнить до конца сеанса</label><button class="primary">Войти</button><p class="note">Сеанс действует до 30 дней. На чужом устройстве не сохраняй вход.</p></form>`)
  if(ticket)v.querySelector("h1").textContent="Добавить ящик"
- if(!ticket)exitForm()
+
  const field=el('pw'),eye=v.querySelector('.secret button')
  eye.onclick=()=>{const hide=field.type==='text';field.type=hide?'password':'text';eye.innerHTML=icon(hide?'eye':'hide');eye.setAttribute('aria-label',hide?'Показать пароль':'Скрыть пароль')}
  v.querySelector('form').onsubmit=e=>{e.preventDefault();if(!busy)load(false,{address:el('addr').value.trim(),password:field.value},el('keep').checked,'all')}
@@ -751,6 +680,21 @@ function inbox(){
  }
  if(more)v.append(button('Показать ещё',()=>load(true),'line'))
 }
+let hideChannel=false
+try{hideChannel=sessionStorage.getItem('wm_ad_closed')==='1'}catch{}
+function channelBanner(){
+ if(hideChannel)return
+ const banner=document.createElement('aside')
+ banner.className='channel'
+ banner.setAttribute('aria-label','Реклама канала Wetterexx')
+ banner.innerHTML='<a href="https://t.me/wetterexx" target="_blank" rel="noopener noreferrer sponsored">@wetterexx ↗<span>Реклама · Новости и раздачи</span></a><button type="button" aria-label="Закрыть рекламу">×</button>'
+ banner.querySelector('button').onclick=()=>{
+  hideChannel=true
+  try{sessionStorage.setItem('wm_ad_closed','1')}catch{}
+  banner.remove()
+ }
+ v.querySelector('.detail').before(banner)
+}
 function openMail(m){
  request('open',{id:m.id},r=>{
   m.unread=false;m.star=r.star;updateFlags(m)
@@ -760,6 +704,7 @@ function openMail(m){
   v.querySelector('.row').append(button('‹  Входящие',back),star)
   v.querySelector('h2').textContent=r.subject;v.querySelector('p').textContent=r.sender;v.querySelector('small').textContent=r.date
   v.querySelector('article').textContent=r.body+(r.cut?'\nПоказана часть письма.':'')
+  channelBanner()
   for(let url of r.links){let b=button(url,()=>{if(confirm('Открыть ссылку из письма?\n'+url))window.open(url,'_blank','noopener,noreferrer')},'link');b.insertAdjacentHTML('beforeend',icon('link'));v.append(b)}
   v.append(button('Отметить непрочитанным',()=>request('unread',{id:m.id},()=>{m.unread=true;updateFlags(m);inbox()}),'line'))
  })
@@ -773,30 +718,9 @@ function link(text,url,style){
  if(url.startsWith('https:')){a.target='_blank';a.rel='noopener noreferrer'}
  v.append(a)
 }
-function welcome(kind){
- const copy={
-  login:['Вход в почту','Подтверди вход через Telegram. Затем введи адрес и пароль своего ящика.'],
-  subscribe:['Остался один шаг','Для доступа нужна подписка на @wetterexx. Подпишись и вернись сюда.'],
-  offline:['Проверка недоступна','Telegram не подтвердил статус подписки. Попробуй ещё раз через минуту.'],
-  account:['Твой аккаунт','Можно вернуться к письмам или сменить аккаунт Telegram.'],
-  setup:['Настройка сайта','Владелец ещё не подключил Telegram Login.'],
-  mailerror:['Roundcube недоступен','Попробуй открыть почту в Wetterexx Mail.'],
-  failed:['Вход не завершён','Открой сайт в обычном браузере и подтверди вход ещё раз.']
- }[kind]
- show('welcome','<div class="welcome"><h1></h1><p></p></div>')
- v.querySelector('h1').textContent=copy[0];v.querySelector('p').textContent=copy[1]
- if(['login','failed'].includes(kind)){
-  link('Войти через Telegram','/auth/start','primary access')
-  v.lastChild.insertAdjacentHTML('afterbegin','<svg viewBox="0 0 24 24" fill="currentColor"><path d="M2 11L21 3Q23 2 22 6L19 20Q18 22 16 21L10 16L18 8Q18 7 17 8L7 14L2 12Q1 12 2 11Z"/></svg>')
-  v.insertAdjacentHTML('beforeend','<p class="terms">Доступ для подписчиков <a href="https://t.me/wetterexx" target="_blank" rel="noopener noreferrer">@wetterexx</a></p><details><summary>Какие данные получит сайт?</summary><p>Telegram передаст ID и данные профиля. Для проверки подписки используем ID. Доступа к чатам и номеру телефона вход не даёт. Пароль от Telegram на этом сайте не вводи.</p></details>')
- }else if(kind==='subscribe'){
-  link('Подписаться на @wetterexx','https://t.me/wetterexx','primary access')
-  link('Проверить подписку','/','classic')
-  exitForm()
- }else if(kind!=='setup'){
-  link(kind==='offline'?'Повторить проверку':'Открыть почту','/','primary access')
-  exitForm()
- }
+function welcome(){
+ show('blocked','<p>Roundcube временно недоступен.</p>')
+ link('Открыть почту','/','classic')
 }
 async function start(){
  if(screenKind!=='mail'){welcome(screenKind);return}
